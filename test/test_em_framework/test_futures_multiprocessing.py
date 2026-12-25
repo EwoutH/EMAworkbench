@@ -1,6 +1,7 @@
 """ """
 
 import multiprocessing
+import sys
 import threading
 import unittest
 import unittest.mock as mock
@@ -8,7 +9,13 @@ import unittest.mock as mock
 import pytest
 
 import ema_workbench
-from ema_workbench import EMAError, Model, RealParameter, ScalarOutcome
+from ema_workbench import (
+    EMAError,
+    Model,
+    RealParameter,
+    ScalarOutcome,
+    SequentialEvaluator,
+)
 from ema_workbench.em_framework import futures_multiprocessing
 
 # Created on 14 Mar 2017
@@ -85,6 +92,45 @@ def test_multiprocessing_model_error_does_not_hang():
         assert "model failed" in str(result["exception"])
 
 
+def _terminate_busy_pools(result):
+    try:
+        for _ in range(5):
+            pool = multiprocessing.Pool(2)
+            # large results, so the workers are nearly always sending one
+            next(pool.imap_unordered(bytes, [20_000_000] * 50))
+            futures_multiprocessing.terminate_pool(pool)
+    except BaseException as e:
+        result["exception"] = e
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no lock on Windows")
+def test_terminate_pool_while_sending_results():
+    """Regression test: terminating must not hang if workers are sending results."""
+    result = {}
+    thread = threading.Thread(target=_terminate_busy_pools, args=(result,), daemon=True)
+    thread.start()
+    thread.join(timeout=60)
+
+    assert not thread.is_alive(), "terminating the pool hangs"
+    assert "exception" not in result, result["exception"]
+
+
+def test_progress_bar_closed_after_model_error():
+    """Regression test: workers that are forked later must not inherit an open bar."""
+    model = Model("failing", function=failing_model)
+    model.uncertainties = [RealParameter("x", 0, 1)]
+    model.outcomes = [ScalarOutcome("y")]
+
+    with (
+        mock.patch("ema_workbench.em_framework.util.tqdm.tqdm") as mocked_tqdm,
+        pytest.raises(EMAError),
+        SequentialEvaluator(model) as evaluator,
+    ):
+        mocked_tqdm.return_value.total = 6
+        evaluator.perform_experiments(6, uncertainty_sampling_kwargs={"rng": 42})
+    mocked_tqdm.return_value.__exit__.assert_called_once()
+
+
 def test_emaerror_is_exception():
     """EMAError must be catchable with except Exception."""
     assert issubclass(EMAError, Exception)
@@ -105,6 +151,7 @@ def model(x=0.0):
 _LOGGING_SCRIPT = """
 import multiprocessing
 import sys
+import time
 
 from ema_workbench import Model, MultiprocessingEvaluator, RealParameter, ScalarOutcome
 from ema_workbench.util import ema_logging
@@ -113,7 +160,9 @@ import logging_model
 
 if __name__ == "__main__":
     multiprocessing.set_start_method(sys.argv[1])
-    ema_logging.log_to_stderr(ema_logging.INFO)
+    logger = ema_logging.log_to_stderr(ema_logging.INFO)
+    # read slower than the workers log, so records are left when they are done
+    logger.handlers[-1].addFilter(lambda record: time.sleep(0.1) or True)
     model = Model("logging", function=logging_model.model)
     model.uncertainties = [RealParameter("x", 0, 1)]
     model.outcomes = [ScalarOutcome("y")]
@@ -129,7 +178,8 @@ def test_worker_log_messages_reach_main_process(tmp_path, start_method):
     Previously, the handler that sends log records to the main process was
     attached to a logger that no module logger propagates to. With fork, the
     messages were only shown because the workers inherited the handlers of
-    the main process, and with spawn they were lost.
+    the main process, and with spawn they were lost. Messages that were still
+    on the queue when the evaluator finished were also lost.
     """
     import os
     import re

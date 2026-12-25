@@ -504,7 +504,13 @@ def perform_experiments(
 
     experiments = experiment_generator(models, scenarios, policies, combine=combine)
 
-    evaluator.evaluate_experiments(experiments, callback, **kwargs)
+    try:
+        evaluator.evaluate_experiments(experiments, callback, **kwargs)
+    except BaseException:
+        # workers that are forked later should not inherit an open progress bar,
+        # because tqdm hangs if they are killed while closing it
+        callback.close()
+        raise
 
     if callback.i != nr_of_exp:
         raise EMAError(

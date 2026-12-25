@@ -11,6 +11,7 @@ import traceback
 import warnings
 from collections.abc import Callable, Iterable
 from logging import handlers
+from multiprocessing.pool import TERMINATE
 
 from ..util import ema_logging, get_module_logger
 from .evaluators import BaseEvaluator
@@ -142,12 +143,38 @@ class LogQueueReader(threading.Thread):
                 logger.callHandlers(record)
             except (KeyboardInterrupt, SystemExit):
                 raise
-            except EOFError:
+            except (EOFError, OSError):
+                # the queue is closed, possibly halfway a record
                 break
             except TypeError:
                 break
             except BaseException:
                 traceback.print_exc(file=sys.stderr)
+
+
+def terminate_pool(pool):
+    """Terminate a pool without killing workers that hold a lock.
+
+    Pool.terminate can kill a worker while it is sending a result. The lock on
+    the result queue is then never released, and terminate waits for it forever.
+    So, kill the workers while holding the locks of both queues.
+
+    """
+    # on Windows, workers send results without a lock
+    if pool._outqueue._wlock is not None:
+        # make sure that killed workers are not replaced
+        pool._worker_handler._state = TERMINATE
+        pool._change_notifier.put(None)
+        pool._worker_handler.join()
+        pool._task_handler._state = TERMINATE
+
+        with pool._inqueue._rlock, pool._outqueue._wlock:
+            for process in pool._pool:
+                process.terminate()
+            for process in pool._pool:
+                process.join()
+
+    pool.terminate()
 
 
 class ExperimentFeeder(threading.Thread):
@@ -266,6 +293,8 @@ class MultiprocessingEvaluator(BaseEvaluator):
         super().__init__(msis, **kwargs)
         self.root_dir = None
         self._pool = None
+        self._log_queue = None
+        self._log_queue_reader = None
 
         # Calculate n_processes if negative value is inputted
         max_processes = multiprocessing.cpu_count()
@@ -296,10 +325,10 @@ class MultiprocessingEvaluator(BaseEvaluator):
 
     def initialize(self):
         """Initialize the multiprocessing pool."""
-        log_queue = multiprocessing.Queue()
+        self._log_queue = multiprocessing.Queue()
 
-        log_queue_reader = LogQueueReader(log_queue)
-        log_queue_reader.start()
+        self._log_queue_reader = LogQueueReader(self._log_queue)
+        self._log_queue_reader.start()
 
         try:
             loglevel = ema_logging._rootlogger.getEffectiveLevel()
@@ -312,7 +341,7 @@ class MultiprocessingEvaluator(BaseEvaluator):
         self._pool = multiprocessing.Pool(
             self.n_processes,
             initializer,
-            (self._msis, log_queue, loglevel, self.root_dir),
+            (self._msis, self._log_queue, loglevel, self.root_dir),
             self.maxtasksperchild,
         )
         self.n_processes = self._pool._processes
@@ -326,7 +355,8 @@ class MultiprocessingEvaluator(BaseEvaluator):
         if exc_type is not None:
             # When an exception is thrown stop accepting new jobs
             # and abort pending jobs without waiting.
-            self._pool.terminate()
+            terminate_pool(self._pool)
+            self._stop_log_queue_reader()
             return False
 
         super().__exit__(exc_type, exc_value, traceback)
@@ -336,9 +366,22 @@ class MultiprocessingEvaluator(BaseEvaluator):
         # Stop accepting new jobs and wait for pending jobs to finish.
         self._pool.close()
         self._pool.join()
+        self._stop_log_queue_reader()
 
         if self.root_dir:
             shutil.rmtree(self.root_dir)
+
+    def _stop_log_queue_reader(self):
+        """Handle the remaining log records and stop the reader.
+
+        The reader stops when all write ends of the queue are closed. Putting
+        None on the queue is not reliable, because a worker that was killed while
+        logging leaves the queue locked.
+
+        """
+        self._log_queue._writer.close()
+        # other processes can have inherited the write end, so don't wait forever
+        self._log_queue_reader.join(timeout=5)
 
     def evaluate_experiments(
         self, experiments: Iterable[Experiment], callback: Callable, **kwargs
