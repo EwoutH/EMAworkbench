@@ -11,6 +11,8 @@ Software 92, 125-141.
 
 """
 
+import functools
+
 import numpy as np
 from lake_models import lake_problem_dps
 
@@ -68,12 +70,7 @@ if __name__ == "__main__":
     ]
 
     # setup and execute the robust optimization
-    def signal_to_noise(data):
-        """Signal to Noise calculation."""
-        mean = np.mean(data)
-        std = np.std(data)
-        sn = mean / std
-        return sn
+    percentile10 = functools.partial(np.percentile, q=10)
 
     MAXIMIZE = ScalarOutcome.MAXIMIZE  # @UndefinedVariable
     MINIMIZE = ScalarOutcome.MINIMIZE  # @UndefinedVariable
@@ -81,10 +78,10 @@ if __name__ == "__main__":
         ScalarOutcome("mean_p", kind=MINIMIZE, variable_name="max_p", function=np.mean),
         ScalarOutcome("std_p", kind=MINIMIZE, variable_name="max_p", function=np.std),
         ScalarOutcome(
-            "sn_reliability",
+            "p10_reliability",
             kind=MAXIMIZE,
             variable_name="reliability",
-            function=signal_to_noise,
+            function=percentile10,
         ),
     ]
     n_scenarios = 10
